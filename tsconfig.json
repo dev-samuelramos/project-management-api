@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    // Versão do JavaScript gerado
+    "target": "ES2023",
+
+    // Resolução de módulos moderna do Node (compatível com CommonJS sem "type": "module")
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+
+    // Pastas de entrada e saída
+    "rootDir": ".",
+    "outDir": "dist",
+
+    // Rigor máximo de tipos
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+
+    // Compatibilidade com imports de pacotes CommonJS (ex.: import express from 'express')
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+
+    // O TS 6 não carrega @types automaticamente, então liste aqui
+    "types": ["node", "jest"]
+  },
+  "include": ["src", "tests", "scripts", "jest.config.ts"],
+  "exclude": ["node_modules", "dist"]
+}

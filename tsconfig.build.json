@@ -1,0 +1,19 @@
+{
+  // Herda tudo do tsconfig.json e muda só o que é específico do build
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    // Com rootDir em "src", o resultado fica em dist/server.js (e não dist/src/server.js)
+    "rootDir": "src",
+    "outDir": "dist",
+
+    // Mapas de origem ajudam a depurar erros em produção
+    "sourceMap": true,
+
+    // Remove comentários do JS final
+    "removeComments": true
+  },
+  // Compila só o código da aplicação
+  "include": ["src"],
+  // Fora do build: testes, scripts, config do jest e arquivos de teste
+  "exclude": ["node_modules", "dist", "tests", "scripts", "jest.config.ts", "**/*.spec.ts"]
+}

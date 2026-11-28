@@ -1,0 +1,21 @@
+# Dependências: o Dockerfile instala as suas próprias com npm ci
+node_modules
+
+# Gerados localmente
+dist
+coverage
+
+# Segredos: NUNCA entram na imagem (o compose injeta as variáveis em tempo de execução)
+.env
+.env.*
+
+# Não necessários para rodar a API
+.git
+.gitignore
+tests
+docs
+*.md
+.vscode
+.idea
+logs
+*.log

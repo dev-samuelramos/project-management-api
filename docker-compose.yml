@@ -1,0 +1,53 @@
+services:
+  # ---------- Banco de dados PostgreSQL ----------
+  db:
+    image: postgres:18
+    container_name: project-management-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: project_management
+      POSTGRES_PASSWORD: project_management
+      POSTGRES_DB: project_management
+    ports:
+      - "5433:5432"
+    volumes:
+      # No Postgres 18 o volume aponta para /var/lib/postgresql (e não para /data)
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      # Só considera o banco "saudável" quando ele aceita conexões
+      test: ["CMD-SHELL", "pg_isready -U project_management -d project_management"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - project-management-net
+
+  # ---------- API (Node.js + Express) ----------
+  api:
+    container_name: project-management-api
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # Carrega as variáveis do .env (segredos JWT, CORS, rate limit...)
+    env_file:
+      - .env
+    # O que está em "environment" TEM PRIORIDADE sobre o env_file
+    environment:
+      NODE_ENV: production
+      PORT: "3000" # porta INTERNA fixa (o mapeamento abaixo decide a porta externa)
+      # Dentro da rede do Compose o host do banco é "db", não "localhost"
+      DATABASE_URL: postgres://project_management:project_management@db:5432/project_management
+    ports:
+      - "${PORT:-3000}:3000"
+    depends_on:
+      db:
+        condition: service_healthy # a API só sobe depois que o banco estiver pronto
+    networks:
+      - project-management-net
+
+volumes:
+  pgdata:
+
+networks:
+  project-management-net:

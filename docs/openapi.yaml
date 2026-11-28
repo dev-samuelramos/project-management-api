@@ -1,0 +1,1269 @@
+openapi: 3.0.3
+
+info:
+  title: Project Management API
+  version: 1.0.0
+    license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+  description: |
+    API REST multi-organização para gerenciamento de projetos, tarefas e comentários.
+
+    ## Autenticação
+    1. Faça `POST /auth/register` ou `POST /auth/login` e guarde o `accessToken` e o `refreshToken`.
+    2. Envie o access token em toda rota protegida: `Authorization: Bearer <accessToken>`.
+    3. O access token expira em pouco tempo (padrão 15 minutos). Renove com `POST /auth/refresh`.
+    4. **Rotação:** cada refresh token só vale **uma vez**. Se um token já usado for reapresentado,
+       a API entende como possível roubo e revoga toda a cadeia de tokens daquele login.
+
+    ## Organizações e papéis
+    Projetos, tarefas e comentários pertencem a uma **organização**. O que cada pessoa pode fazer
+    depende do papel dela nela: `OWNER` > `ADMIN` > `MEMBER` > `VIEWER`.
+
+    | Ação                                  | OWNER | ADMIN | MEMBER                 | VIEWER |
+    |---------------------------------------|:-----:|:-----:|:----------------------:|:------:|
+    | Ler projetos, tarefas e comentários   |   ✅  |   ✅  |           ✅           |   ✅   |
+    | Criar, editar e apagar projetos       |   ✅  |   ✅  |           ❌           |   ❌   |
+    | Criar e editar tarefas                |   ✅  |   ✅  |           ✅           |   ❌   |
+    | Apagar tarefas                        |   ✅  |   ✅  | só as que ele criou    |   ❌   |
+    | Comentar                              |   ✅  |   ✅  |           ✅           |   ❌   |
+    | Editar comentário                     | só o autor | só o autor | só o autor    |   ❌   |
+    | Apagar comentário                     |   ✅  |   ✅  | só o próprio           |   ❌   |
+    | Adicionar, alterar e remover membros  |   ✅  |   ✅  |           ❌           |   ❌   |
+    | Editar a organização                  |   ✅  |   ✅  |           ❌           |   ❌   |
+    | Apagar a organização                  |   ✅  |   ❌  |           ❌           |   ❌   |
+
+    Quem **não é membro** de uma organização recebe `404` (e não `403`), para não revelar que ela existe.
+
+    ## Erros
+    Toda resposta de erro segue o mesmo formato (`Error`), com um `code` estável para o cliente
+    tratar por código (e não pela mensagem) e um `requestId` para localizar a requisição nos logs.
+    O mesmo valor também vai no header `X-Request-Id`.
+
+    ## Limites
+    - Limite geral: 100 requisições por IP a cada 15 minutos (configurável).
+    - `POST /auth/register` e `POST /auth/login`: 10 tentativas por IP a cada 15 minutos.
+    - Corpo JSON: máximo de 1 MB (acima disso, `413`).
+    - Origens de navegador fora de `CORS_ORIGINS` recebem `403`.
+
+servers:
+  - url: http://localhost:3000/api/v1
+    description: Desenvolvimento local
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Saúde
+    description: Verificações de funcionamento (fora do prefixo /api/v1)
+  - name: Auth
+    description: Cadastro, login e renovação de sessão
+  - name: Usuários
+    description: Perfil do usuário autenticado
+  - name: Organizações
+    description: Criação e gestão das organizações
+  - name: Membros
+    description: Time de uma organização e seus papéis
+  - name: Projetos
+    description: Projetos de uma organização
+  - name: Tarefas
+    description: Tarefas de um projeto
+  - name: Comentários
+    description: Comentários de uma tarefa
+
+# =====================================================================================
+paths:
+  # ---------------------------------------------------------------- Saúde
+  /health:
+    servers:
+      - url: http://localhost:3000
+    get:
+      tags: [Saúde]
+      summary: Liveness (o processo está de pé?)
+      security: []
+      responses:
+        '200':
+          description: API no ar
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+
+  /health/ready:
+    servers:
+      - url: http://localhost:3000
+    get:
+      tags: [Saúde]
+      summary: Readiness (o banco de dados está respondendo?)
+      security: []
+      responses:
+        '200':
+          description: API pronta para receber tráfego
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ready }
+        '503':
+          description: Banco de dados indisponível
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: unavailable }
+
+  # ---------------------------------------------------------------- Auth
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Cadastrar usuário
+      description: Cria a conta e já devolve os tokens (o usuário fica logado). O e-mail é normalizado para minúsculas.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+      responses:
+        '201':
+          description: Usuário criado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409':
+          description: E-mail já cadastrado (`EMAIL_ALREADY_EXISTS`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Entrar
+      description: |
+        A resposta é a mesma para "e-mail inexistente", "senha errada" e "usuário inativo"
+        (`INVALID_CREDENTIALS`), para não revelar quais e-mails existem.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200':
+          description: Login realizado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Renovar tokens (rotação)
+      description: |
+        Troca um refresh token válido por **um par novo** (access + refresh). O token enviado
+        deixa de valer. Reapresentar um token já usado revoga toda a cadeia daquele login
+        e exige novo login.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RefreshRequest' }
+      responses:
+        '200':
+          description: Novo par de tokens
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthTokens' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Encerrar a sessão atual
+      description: |
+        Revoga a cadeia do refresh token informado. É **idempotente**: um token inválido
+        ou já revogado também responde `204`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RefreshRequest' }
+      responses:
+        '204': { description: Sessão encerrada }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /auth/logout-all:
+    post:
+      tags: [Auth]
+      summary: Encerrar todas as sessões (todos os dispositivos)
+      responses:
+        '204': { description: Todos os refresh tokens do usuário foram revogados }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ---------------------------------------------------------------- Usuários
+  /users/me:
+    get:
+      tags: [Usuários]
+      summary: Perfil do usuário autenticado
+      responses:
+        '200':
+          description: Perfil (nunca inclui a senha)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublicUser' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Usuários]
+      summary: Atualizar o próprio perfil
+      description: Por enquanto só o nome pode ser alterado. Outros campos enviados são ignorados.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateMeRequest' }
+      responses:
+        '200':
+          description: Perfil atualizado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublicUser' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ---------------------------------------------------------------- Organizações
+  /organizations:
+    get:
+      tags: [Organizações]
+      summary: Listar as minhas organizações
+      description: Devolve só as organizações das quais o usuário é membro, com o papel dele em cada uma.
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Lista paginada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Organizações]
+      summary: Criar organização
+      description: Quem cria vira `OWNER`. Se o `slug` não for informado, é gerado a partir do nome ("Minha Empresa" → `minha-empresa`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateOrganizationRequest' }
+      responses:
+        '201':
+          description: Organização criada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /organizations/{orgId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    get:
+      tags: [Organizações]
+      summary: Detalhar organização
+      description: "Papéis: qualquer membro."
+      responses:
+        '200':
+          description: Organização
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Organizações]
+      summary: Renomear organização
+      description: "Papéis: `OWNER`, `ADMIN`. O slug é fixo depois de criado."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateOrganizationRequest' }
+      responses:
+        '200':
+          description: Organização atualizada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Organizações]
+      summary: Apagar organização
+      description: |
+        Papéis: apenas `OWNER`. **Irreversível:** apaga em cascata membros, projetos,
+        tarefas e comentários.
+      responses:
+        '204': { description: Organização apagada }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ---------------------------------------------------------------- Membros
+  /organizations/{orgId}/members:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    get:
+      tags: [Membros]
+      summary: Listar membros
+      description: "Papéis: qualquer membro."
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Lista paginada, com nome e e-mail de cada membro
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MemberList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Membros]
+      summary: Adicionar membro (por e-mail)
+      description: |
+        Papéis: `OWNER`, `ADMIN`. A pessoa precisa **já ter conta**. Só é possível atribuir
+        um papel **menor** que o seu (um `ADMIN` não cria outro `ADMIN`). `OWNER` não pode ser
+        atribuído por aqui: o dono nasce com a organização.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AddMemberRequest' }
+      responses:
+        '201':
+          description: Membro adicionado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Membership' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: Organização não encontrada, ou nenhum usuário com esse e-mail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: A pessoa já é membro da organização
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /organizations/{orgId}/members/{userId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/UserId'
+    patch:
+      tags: [Membros]
+      summary: Alterar o papel de um membro
+      description: |
+        Papéis: `OWNER`, `ADMIN`. Regras: ninguém altera o próprio papel, e quem executa precisa
+        ter papel **maior** que o papel atual do alvo **e** que o novo papel.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateMemberRoleRequest' }
+      responses:
+        '200':
+          description: Papel atualizado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Membership' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Membros]
+      summary: Remover membro (ou sair da organização)
+      description: |
+        - **Qualquer membro** pode remover a si mesmo (sair), exceto o `OWNER`.
+        - Remover **outra pessoa**: apenas `OWNER` e `ADMIN`, e só quem tem papel menor que o seu.
+        - O `OWNER` nunca pode ser removido.
+      responses:
+        '204': { description: Membro removido }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ---------------------------------------------------------------- Projetos
+  /organizations/{orgId}/projects:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    get:
+      tags: [Projetos]
+      summary: Listar projetos
+      description: "Papéis: qualquer membro. Os mais recentes primeiro."
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+        - name: status
+          in: query
+          description: Filtra por status
+          schema: { $ref: '#/components/schemas/ProjectStatus' }
+        - name: search
+          in: query
+          description: Busca por parte do nome (sem diferenciar maiúsculas; `%` e `_` são tratados como texto)
+          schema: { type: string, minLength: 1, maxLength: 100 }
+      responses:
+        '200':
+          description: Lista paginada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Projetos]
+      summary: Criar projeto
+      description: "Papéis: `OWNER`, `ADMIN`. Status padrão: `ACTIVE`. O nome é único dentro da organização."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateProjectRequest' }
+      responses:
+        '201':
+          description: Projeto criado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Project' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /organizations/{orgId}/projects/{projectId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Projetos]
+      summary: Detalhar projeto
+      description: "Papéis: qualquer membro."
+      responses:
+        '200':
+          description: Projeto
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Project' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Projetos]
+      summary: Atualizar projeto
+      description: |
+        Papéis: `OWNER`, `ADMIN`. Envie só o que mudou. `null` limpa `description`, `startDate` e `dueDate`.
+        As datas são conferidas já combinadas com as que estão salvas (entrega não pode ser anterior ao início).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateProjectRequest' }
+      responses:
+        '200':
+          description: Projeto atualizado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Project' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      tags: [Projetos]
+      summary: Apagar projeto
+      description: "Papéis: `OWNER`, `ADMIN`. Apaga em cascata as tarefas e os comentários do projeto."
+      responses:
+        '204': { description: Projeto apagado }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ---------------------------------------------------------------- Tarefas
+  /organizations/{orgId}/projects/{projectId}/tasks:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Tarefas]
+      summary: Listar tarefas (com filtros, busca e ordenação)
+      description: |
+        Papéis: qualquer membro. Os filtros podem ser combinados.
+
+        A busca (`search`) usa **texto completo em português** no título e na descrição:
+        "relatórios" encontra "relatório", mas um pedaço solto de palavra ("relat") não encontra nada.
+        Na ordenação por `dueDate`, tarefas **sem prazo vêm por último**.
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/TaskStatus' }
+        - name: priority
+          in: query
+          schema: { $ref: '#/components/schemas/TaskPriority' }
+        - name: assigneeId
+          in: query
+          description: Só as tarefas deste responsável
+          schema: { type: string, format: uuid }
+        - name: search
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 100 }
+        - name: sortBy
+          in: query
+          description: Critério de ordenação (`priority` ordena URGENT → LOW, e não alfabeticamente)
+          schema: { type: string, enum: [createdAt, dueDate, priority], default: createdAt }
+        - name: order
+          in: query
+          schema: { type: string, enum: [asc, desc], default: desc }
+      responses:
+        '200':
+          description: Lista paginada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Tarefas]
+      summary: Criar tarefa
+      description: |
+        Papéis: `OWNER`, `ADMIN`, `MEMBER`. A tarefa nasce sempre com status `TODO`.
+        O responsável precisa ser membro da organização e **não pode ser `VIEWER`**.
+        Projetos `ARCHIVED` não aceitam novas tarefas (`409`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTaskRequest' }
+      responses:
+        '201':
+          description: Tarefa criada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Task' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Projeto arquivado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /organizations/{orgId}/projects/{projectId}/tasks/{taskId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TaskId'
+    get:
+      tags: [Tarefas]
+      summary: Detalhar tarefa
+      description: "Papéis: qualquer membro."
+      responses:
+        '200':
+          description: Tarefa
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Task' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Tarefas]
+      summary: Atualizar tarefa
+      description: |
+        Papéis: `OWNER`, `ADMIN`, `MEMBER`. Envie só o que mudou. `assigneeId: null` remove o responsável.
+
+        **Transições de status permitidas:**
+
+        | De            | Para                                         |
+        |---------------|----------------------------------------------|
+        | `TODO`        | `IN_PROGRESS`, `CANCELED`                    |
+        | `IN_PROGRESS` | `TODO`, `IN_REVIEW`, `DONE`, `CANCELED`      |
+        | `IN_REVIEW`   | `IN_PROGRESS`, `DONE`, `CANCELED`            |
+        | `DONE`        | `IN_PROGRESS` (reabrir)                      |
+        | `CANCELED`    | `TODO` (reabrir)                             |
+
+        Ao ir para `DONE`, `completedAt` é preenchido; ao reabrir, volta a `null`.
+        Transição fora da tabela devolve `400` com as opções válidas em `details`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateTaskRequest' }
+      responses:
+        '200':
+          description: Tarefa atualizada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Task' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Tarefas]
+      summary: Apagar tarefa
+      description: |
+        Papéis: `OWNER` e `ADMIN` apagam qualquer tarefa; `MEMBER` apenas as que **ele criou**;
+        `VIEWER` não apaga. Os comentários da tarefa são apagados junto.
+      responses:
+        '204': { description: Tarefa apagada }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ---------------------------------------------------------------- Comentários
+  /organizations/{orgId}/projects/{projectId}/tasks/{taskId}/comments:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TaskId'
+    get:
+      tags: [Comentários]
+      summary: Listar comentários da tarefa
+      description: "Papéis: qualquer membro. Em ordem cronológica (do mais antigo ao mais novo)."
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Lista paginada, com o nome do autor
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CommentList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Comentários]
+      summary: Comentar
+      description: "Papéis: `OWNER`, `ADMIN`, `MEMBER`. O texto é aparado (trim); comentário vazio é recusado."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CommentRequest' }
+      responses:
+        '201':
+          description: Comentário criado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Comment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /organizations/{orgId}/projects/{projectId}/tasks/{taskId}/comments/{commentId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TaskId'
+      - $ref: '#/components/parameters/CommentId'
+    patch:
+      tags: [Comentários]
+      summary: Editar comentário
+      description: Somente o **autor** edita o próprio comentário (nem `OWNER` nem `ADMIN` editam o texto de outra pessoa).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CommentRequest' }
+      responses:
+        '200':
+          description: Comentário atualizado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Comment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Comentários]
+      summary: Apagar comentário
+      description: |
+        O **autor** apaga o próprio comentário. `OWNER` e `ADMIN` podem **moderar** (apagar o de
+        qualquer pessoa); nesse caso a auditoria marca `moderated: true`.
+      responses:
+        '204': { description: Comentário apagado }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+# =====================================================================================
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token JWT obtido em `/auth/login` ou `/auth/register`.
+
+  # ---------------------------------------------------------------- Parâmetros
+  parameters:
+    OrgId:
+      name: orgId
+      in: path
+      required: true
+      description: Id da organização
+      schema: { type: string, format: uuid }
+    UserId:
+      name: userId
+      in: path
+      required: true
+      description: Id do usuário (membro)
+      schema: { type: string, format: uuid }
+    ProjectId:
+      name: projectId
+      in: path
+      required: true
+      description: Id do projeto
+      schema: { type: string, format: uuid }
+    TaskId:
+      name: taskId
+      in: path
+      required: true
+      description: Id da tarefa
+      schema: { type: string, format: uuid }
+    CommentId:
+      name: commentId
+      in: path
+      required: true
+      description: Id do comentário
+      schema: { type: string, format: uuid }
+    Page:
+      name: page
+      in: query
+      description: Página (começa em 1)
+      schema: { type: integer, minimum: 1, default: 1 }
+    Limit:
+      name: limit
+      in: query
+      description: Itens por página (máximo 100)
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+
+  # ---------------------------------------------------------------- Respostas de erro reutilizáveis
+  responses:
+    BadRequest:
+      description: |
+        Dados inválidos (`VALIDATION_ERROR`) ou JSON malformado (`INVALID_JSON`).
+        Cada campo com problema aparece em `details`.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: Dados inválidos
+              details:
+                - { field: body.email, message: E-mail inválido }
+                - { field: body.password, message: A senha deve ter ao menos 8 caracteres }
+              requestId: 5f0c2a1e-8d3b-4c52-9a77-1b6f0e3d9a10
+    Unauthorized:
+      description: |
+        Não autenticado. Códigos: `TOKEN_MISSING`, `TOKEN_INVALID`, `TOKEN_EXPIRED`
+        ou `INVALID_CREDENTIALS` (login).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: TOKEN_EXPIRED
+              message: Token expirado
+              requestId: 5f0c2a1e-8d3b-4c52-9a77-1b6f0e3d9a10
+    Forbidden:
+      description: O papel do usuário não permite esta ação (`FORBIDDEN`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: FORBIDDEN
+              message: Seu papel não permite esta ação
+              requestId: 5f0c2a1e-8d3b-4c52-9a77-1b6f0e3d9a10
+    NotFound:
+      description: |
+        Recurso não encontrado (`NOT_FOUND`). Também é a resposta para quem **não é membro**
+        da organização, para não revelar que ela existe.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: NOT_FOUND
+              message: Organização não encontrada
+              requestId: 5f0c2a1e-8d3b-4c52-9a77-1b6f0e3d9a10
+    Conflict:
+      description: Conflito com o estado atual (`CONFLICT`), por exemplo nome ou slug já em uso
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: CONFLICT
+              message: Já existe um projeto com este nome na organização
+              requestId: 5f0c2a1e-8d3b-4c52-9a77-1b6f0e3d9a10
+    TooManyRequests:
+      description: Limite de requisições excedido (`RATE_LIMIT_EXCEEDED`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: RATE_LIMIT_EXCEEDED
+              message: Muitas requisições. Tente novamente mais tarde
+              requestId: 5f0c2a1e-8d3b-4c52-9a77-1b6f0e3d9a10
+
+  # ---------------------------------------------------------------- Schemas
+  schemas:
+    # ---------- Erros e paginação ----------
+    ErrorCode:
+      type: string
+      enum:
+        - VALIDATION_ERROR
+        - INVALID_JSON
+        - PAYLOAD_TOO_LARGE
+        - UNAUTHORIZED
+        - INVALID_CREDENTIALS
+        - TOKEN_MISSING
+        - TOKEN_INVALID
+        - TOKEN_EXPIRED
+        - FORBIDDEN
+        - NOT_FOUND
+        - ROUTE_NOT_FOUND
+        - CONFLICT
+        - EMAIL_ALREADY_EXISTS
+        - RATE_LIMIT_EXCEEDED
+        - INTERNAL_ERROR
+
+    ErrorDetail:
+      type: object
+      required: [message]
+      properties:
+        field:
+          type: string
+          description: Campo com problema, no formato `body.campo`, `query.campo` ou `params.campo`
+          example: body.email
+        message:
+          type: string
+          example: E-mail inválido
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, requestId]
+          properties:
+            code: { $ref: '#/components/schemas/ErrorCode' }
+            message:
+              type: string
+              example: Dados inválidos
+            details:
+              type: array
+              items: { $ref: '#/components/schemas/ErrorDetail' }
+            requestId:
+              type: string
+              description: Mesmo valor do header `X-Request-Id`; use para localizar a requisição nos logs
+              example: 5f0c2a1e-8d3b-4c52-9a77-1b6f0e3d9a10
+            stack:
+              type: string
+              description: Stack trace. Só aparece em erros 500 com `NODE_ENV=development`.
+
+    PaginationMeta:
+      type: object
+      required: [page, limit, total, totalPages, hasNextPage, hasPreviousPage]
+      properties:
+        page: { type: integer, example: 1 }
+        limit: { type: integer, example: 20 }
+        total: { type: integer, description: Total de registros (ignorando a paginação), example: 45 }
+        totalPages: { type: integer, example: 3 }
+        hasNextPage: { type: boolean, example: true }
+        hasPreviousPage: { type: boolean, example: false }
+
+    # ---------- Auth e usuários ----------
+    RegisterRequest:
+      type: object
+      required: [name, email, password]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 120, example: Ana Souza }
+        email: { type: string, format: email, maxLength: 255, example: ana@example.com }
+        password:
+          type: string
+          format: password
+          minLength: 8
+          maxLength: 72
+          description: Máximo de 72 caracteres (limite do bcrypt)
+          example: senha12345
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email, example: ana@example.com }
+        password: { type: string, format: password, example: senha12345 }
+
+    RefreshRequest:
+      type: object
+      required: [refreshToken]
+      properties:
+        refreshToken: { type: string, description: Refresh token recebido no login ou na última renovação }
+
+    AuthTokens:
+      type: object
+      required: [accessToken, refreshToken]
+      properties:
+        accessToken: { type: string, description: "JWT de vida curta, enviado no header Authorization" }
+        refreshToken: { type: string, description: "JWT de vida longa, uso único (rotação)" }
+
+    AuthResult:
+      allOf:
+        - $ref: '#/components/schemas/AuthTokens'
+        - type: object
+          required: [user]
+          properties:
+            user: { $ref: '#/components/schemas/PublicUser' }
+
+    PublicUser:
+      type: object
+      required: [id, name, email, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, example: Ana Souza }
+        email: { type: string, format: email, example: ana@example.com }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    UpdateMeRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 120, example: Ana Maria Souza }
+
+    # ---------- Organizações e membros ----------
+    MembershipRole:
+      type: string
+      enum: [OWNER, ADMIN, MEMBER, VIEWER]
+
+    AssignableRole:
+      type: string
+      description: Papéis que podem ser atribuídos (OWNER nasce com a organização)
+      enum: [ADMIN, MEMBER, VIEWER]
+
+    Organization:
+      type: object
+      required: [id, name, slug, ownerId, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, example: Minha Empresa }
+        slug: { type: string, example: minha-empresa }
+        ownerId: { type: string, format: uuid }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    OrganizationWithRole:
+      allOf:
+        - $ref: '#/components/schemas/Organization'
+        - type: object
+          required: [role]
+          properties:
+            role: { $ref: '#/components/schemas/MembershipRole' }
+
+    OrganizationList:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationWithRole' }
+        meta: { $ref: '#/components/schemas/PaginationMeta' }
+
+    CreateOrganizationRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 120, example: Minha Empresa }
+        slug:
+          type: string
+          minLength: 3
+          maxLength: 80
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: Letras minúsculas, números e hífens. Se omitido, é gerado a partir do nome.
+          example: minha-empresa
+
+    UpdateOrganizationRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 120 }
+
+    Membership:
+      type: object
+      required: [id, organizationId, userId, role, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        organizationId: { type: string, format: uuid }
+        userId: { type: string, format: uuid }
+        role: { $ref: '#/components/schemas/MembershipRole' }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    Member:
+      allOf:
+        - $ref: '#/components/schemas/Membership'
+        - type: object
+          required: [userName, userEmail]
+          properties:
+            userName: { type: string }
+            userEmail: { type: string, format: email }
+
+    MemberList:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Member' }
+        meta: { $ref: '#/components/schemas/PaginationMeta' }
+
+    AddMemberRequest:
+      type: object
+      required: [email]
+      properties:
+        email: { type: string, format: email, description: E-mail de alguém que já tem conta }
+        role:
+          allOf:
+            - $ref: '#/components/schemas/AssignableRole'
+          default: MEMBER
+
+    UpdateMemberRoleRequest:
+      type: object
+      required: [role]
+      properties:
+        role: { $ref: '#/components/schemas/AssignableRole' }
+
+    # ---------- Projetos ----------
+    ProjectStatus:
+      type: string
+      enum: [PLANNING, ACTIVE, ON_HOLD, COMPLETED, ARCHIVED]
+
+    Project:
+      type: object
+      required: [id, organizationId, name, description, status, startDate, dueDate, createdBy, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        organizationId: { type: string, format: uuid }
+        name: { type: string, example: Site novo }
+        description: { type: string, nullable: true }
+        status: { $ref: '#/components/schemas/ProjectStatus' }
+        startDate: { type: string, format: date, nullable: true, example: '2026-12-01' }
+        dueDate: { type: string, format: date, nullable: true, example: '2027-03-01' }
+        createdBy:
+          type: string
+          format: uuid
+          nullable: true
+          description: Nulo se o autor foi removido
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    ProjectList:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Project' }
+        meta: { $ref: '#/components/schemas/PaginationMeta' }
+
+    CreateProjectRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 150, example: Site novo }
+        description: { type: string, maxLength: 5000 }
+        status:
+          allOf:
+            - $ref: '#/components/schemas/ProjectStatus'
+          default: ACTIVE
+        startDate: { type: string, format: date, nullable: true, example: '2026-12-01' }
+        dueDate:
+          type: string
+          format: date
+          nullable: true
+          description: Não pode ser anterior a `startDate`
+          example: '2027-03-01'
+
+    UpdateProjectRequest:
+      type: object
+      minProperties: 1
+      description: Envie só os campos que mudam. `null` limpa `description`, `startDate` e `dueDate`.
+      properties:
+        name: { type: string, minLength: 2, maxLength: 150 }
+        description: { type: string, maxLength: 5000, nullable: true }
+        status: { $ref: '#/components/schemas/ProjectStatus' }
+        startDate: { type: string, format: date, nullable: true }
+        dueDate: { type: string, format: date, nullable: true }
+
+    # ---------- Tarefas ----------
+    TaskStatus:
+      type: string
+      enum: [TODO, IN_PROGRESS, IN_REVIEW, DONE, CANCELED]
+
+    TaskPriority:
+      type: string
+      enum: [LOW, MEDIUM, HIGH, URGENT]
+
+    Task:
+      type: object
+      required: [id, projectId, title, description, status, priority, assigneeId, createdBy, dueDate, completedAt, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        title: { type: string, example: Desenhar a tela de login }
+        description: { type: string, nullable: true }
+        status: { $ref: '#/components/schemas/TaskStatus' }
+        priority: { $ref: '#/components/schemas/TaskPriority' }
+        assigneeId: { type: string, format: uuid, nullable: true, description: Responsável }
+        createdBy: { type: string, format: uuid, nullable: true }
+        dueDate: { type: string, format: date-time, nullable: true }
+        completedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Preenchido ao ir para DONE; volta a nulo ao reabrir
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    TaskList:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Task' }
+        meta: { $ref: '#/components/schemas/PaginationMeta' }
+
+    CreateTaskRequest:
+      type: object
+      required: [title]
+      properties:
+        title: { type: string, minLength: 2, maxLength: 200, example: Desenhar a tela de login }
+        description: { type: string, maxLength: 10000 }
+        priority:
+          allOf:
+            - $ref: '#/components/schemas/TaskPriority'
+          default: MEDIUM
+        assigneeId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Membro da organização (não pode ser VIEWER)
+        dueDate:
+          type: string
+          format: date-time
+          nullable: true
+          description: ISO 8601 com fuso
+          example: '2026-12-31T23:59:00Z'
+
+    UpdateTaskRequest:
+      type: object
+      minProperties: 1
+      description: Envie só os campos que mudam. `null` limpa `description`, `assigneeId` e `dueDate`.
+      properties:
+        title: { type: string, minLength: 2, maxLength: 200 }
+        description: { type: string, maxLength: 10000, nullable: true }
+        status: { $ref: '#/components/schemas/TaskStatus' }
+        priority: { $ref: '#/components/schemas/TaskPriority' }
+        assigneeId: { type: string, format: uuid, nullable: true }
+        dueDate: { type: string, format: date-time, nullable: true }
+
+    # ---------- Comentários ----------
+    Comment:
+      type: object
+      required: [id, taskId, authorId, content, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        taskId: { type: string, format: uuid }
+        authorId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Nulo se o autor foi removido (o comentário permanece)
+        content: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    CommentWithAuthor:
+      allOf:
+        - $ref: '#/components/schemas/Comment'
+        - type: object
+          properties:
+            authorName: { type: string, nullable: true }
+
+    CommentList:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/CommentWithAuthor' }
+        meta: { $ref: '#/components/schemas/PaginationMeta' }
+
+    CommentRequest:
+      type: object
+      required: [content]
+      properties:
+        content:
+          type: string
+          minLength: 1
+          maxLength: 5000
+          description: Aparado (trim); texto só com espaços é recusado
+          example: Primeira versão no Figma.
