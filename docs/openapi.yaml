@@ -3,7 +3,7 @@ openapi: 3.0.3
 info:
   title: Project Management API
   version: 1.0.0
-    license:
+  license:
     name: MIT
     url: https://opensource.org/licenses/MIT
   description: |
